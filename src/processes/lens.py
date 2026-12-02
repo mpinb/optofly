@@ -13,10 +13,11 @@ from optotune_lens import ICC1C as LensDriver
 from src.utils.config import AppConfig
 from src.utils.csv_writer import CSVWriter
 from src.utils.trigger_timing import extract_trigger_timing
-from src.utils.worker import WorkerProcess
+from src.utils.worker import ConsecutiveFailures, PersistentFailure, WorkerProcess
 
 VALID_CALIBRATION_MODELS = ("linear", "quadratic", "power", "inverse")
 LOCAL_TIMEOUT_FACTOR = 1.5
+MAX_CONSECUTIVE_LENS_ERRORS = 10
 
 
 def configure_active_braid_socket(sock, zmq_config) -> None:
@@ -228,6 +229,9 @@ class LiquidLens(WorkerProcess):
         # see _log_error_throttled().
         self._last_error_message: str | None = None
         self._suppressed_error_count: int = 0
+        self._lens_failures: ConsecutiveFailures = ConsecutiveFailures(
+            limit=MAX_CONSECUTIVE_LENS_ERRORS
+        )
 
     def initialize(self):
         self.logger.debug(f"Liquid Lens config: {self.lens_config}")
@@ -517,126 +521,134 @@ class LiquidLens(WorkerProcess):
         poller.register(self.trigger_socket, zmq.POLLIN)
         poller.register(self.active_braid_socket, zmq.POLLIN)
 
-        while self.is_running and not self.stop_event.is_set():
-            try:
-                socks = {s for s, _ in poller.poll(timeout=10)}
-
-                if self.trigger_socket in socks:
-                    self._drain_trigger_socket()
-
-                if not self.is_tracking:
-                    if self.active_braid_socket in socks:
-                        self._drain_active_braid_idle()
-                    continue
-
-                # Rate-limit before doing any predictor work: the linear
-                # predictor is stateless (no filter state to keep "warm"
-                # between commands), so a measurement received while still
-                # inside the hardware's 25ms floor will simply be
-                # superseded by BraidPublisher's next update ~10ms later --
-                # nothing is lost by skipping it early. Never applies to
-                # the pending first-update-post-ZONE_ENTER command, which
-                # must always be processed; the late check further below
-                # still enforces the floor for that path.
-                if _is_lens_rate_limited(
-                    self._pending_first_update, self._last_cmd_time, time.monotonic()
-                ):
-                    continue
-
-                if self._check_local_timeout(time.monotonic()):
-                    continue
-
-                if self._pending_first_update is not None:
-                    is_first_command = True
-                    update = self._pending_first_update
-                    self._pending_first_update = None
-                elif self.active_braid_socket in socks:
-                    is_first_command = False
-                    update = self._get_latest_active_update()
-                else:
-                    continue
-
-                if update is None:
-                    continue
-
-                t_lens_recv = time.time()
-                x, y, z = update["x"], update["y"], update["z"]
-                vz = update.get("zvel", 0.0)
-                timestamp = update.get("timestamp")
-                t_relay = update.get("t_relay")
-
-                # Pick the focus depth according to predictor mode.
-                predictor = self.lens_config.predictor
-                if predictor == "linear":
-                    focus_z = z + vz * self._prediction_time
-                else:
-                    focus_z = z
-
-                # Command the lens and record timing.
-                prev_dpt = self._last_dpt
+        try:
+            while self.is_running and not self.stop_event.is_set():
                 try:
-                    target_dpt = self.lens_calibration.get_dpt(focus_z)
-                    # Slew-rate limit: ramp large transitions so the lens's
-                    # ~400 Hz resonance isn't excited by abrupt steps.
-                    max_step = self.lens_config.max_diopter_step
-                    if max_step > 0 and self._last_dpt is not None:
-                        delta = target_dpt - self._last_dpt
-                        delta = max(-max_step, min(max_step, delta))
-                        dpt = self._last_dpt + delta
+                    socks = {s for s, _ in poller.poll(timeout=10)}
+
+                    if self.trigger_socket in socks:
+                        self._drain_trigger_socket()
+
+                    if not self.is_tracking:
+                        if self.active_braid_socket in socks:
+                            self._drain_active_braid_idle()
+                        continue
+
+                    # Rate-limit before doing any predictor work: the linear
+                    # predictor is stateless (no filter state to keep "warm"
+                    # between commands), so a measurement received while still
+                    # inside the hardware's 25ms floor will simply be
+                    # superseded by BraidPublisher's next update ~10ms later --
+                    # nothing is lost by skipping it early. Never applies to
+                    # the pending first-update-post-ZONE_ENTER command, which
+                    # must always be processed; the late check further below
+                    # still enforces the floor for that path.
+                    if _is_lens_rate_limited(
+                        self._pending_first_update,
+                        self._last_cmd_time,
+                        time.monotonic(),
+                    ):
+                        continue
+
+                    if self._check_local_timeout(time.monotonic()):
+                        continue
+
+                    if self._pending_first_update is not None:
+                        is_first_command = True
+                        update = self._pending_first_update
+                        self._pending_first_update = None
+                    elif self.active_braid_socket in socks:
+                        is_first_command = False
+                        update = self._get_latest_active_update()
                     else:
-                        dpt = target_dpt
-                    if prev_dpt is not None and abs(dpt - prev_dpt) < 1e-5:
-                        continue
-                    now = time.monotonic()
-                    if now - self._last_cmd_time < 0.025:
                         continue
 
-                    self._last_dpt = dpt
-                    self._last_cmd_time = now
-                    t_serial_start = time.time()
-                    self.lens_driver.set_diopter(dpt)
-                    t_diopter_sent = time.time()
-                    delay_ms = (t_diopter_sent - t_serial_start) * 1000.0
-                    self._log_csv(
-                        "focus",
-                        obj_id=self.current_tracked_obj,
-                        x=x,
-                        y=y,
-                        z=z,
-                        focus_z=focus_z,
-                        diopter=dpt,
-                        predictor=self.lens_config.predictor,
-                    )
-                    self._timing_rows.append(
-                        {
-                            "t_braid": timestamp,
-                            "t_relay": t_relay,
-                            "t_lens_recv": t_lens_recv,
-                            "t_serial_start": t_serial_start,
-                            "t_diopter_sent": t_diopter_sent,
-                            "delay_ms": delay_ms,
-                            "frame": update.get("frame"),
-                            "obj_id": self.current_tracked_obj,
-                            "x": x,
-                            "y": y,
-                            "z": z,
-                            "focus_z": focus_z,
-                            "diopter": dpt,
-                            "target_diopter": target_dpt,
-                            "predictor": self.lens_config.predictor,
-                        }
-                    )
-                    if is_first_command:
-                        self._publish_latency(update, t_diopter_sent)
+                    if update is None:
+                        continue
+
+                    t_lens_recv = time.time()
+                    x, y, z = update["x"], update["y"], update["z"]
+                    vz = update.get("zvel", 0.0)
+                    timestamp = update.get("timestamp")
+                    t_relay = update.get("t_relay")
+
+                    # Pick the focus depth according to predictor mode.
+                    predictor = self.lens_config.predictor
+                    if predictor == "linear":
+                        focus_z = z + vz * self._prediction_time
+                    else:
+                        focus_z = z
+
+                    # Command the lens and record timing.
+                    prev_dpt = self._last_dpt
+                    try:
+                        target_dpt = self.lens_calibration.get_dpt(focus_z)
+                        # Slew-rate limit: ramp large transitions so the lens's
+                        # ~400 Hz resonance isn't excited by abrupt steps.
+                        max_step = self.lens_config.max_diopter_step
+                        if max_step > 0 and self._last_dpt is not None:
+                            delta = target_dpt - self._last_dpt
+                            delta = max(-max_step, min(max_step, delta))
+                            dpt = self._last_dpt + delta
+                        else:
+                            dpt = target_dpt
+                        if prev_dpt is not None and abs(dpt - prev_dpt) < 1e-5:
+                            continue
+                        now = time.monotonic()
+                        if now - self._last_cmd_time < 0.025:
+                            continue
+
+                        self._last_cmd_time = now
+                        t_serial_start = time.time()
+                        self.lens_driver.set_diopter(dpt)
+                        self._last_dpt = dpt
+                        self._lens_failures.success()
+                        t_diopter_sent = time.time()
+                        delay_ms = (t_diopter_sent - t_serial_start) * 1000.0
+                        self._log_csv(
+                            "focus",
+                            obj_id=self.current_tracked_obj,
+                            x=x,
+                            y=y,
+                            z=z,
+                            focus_z=focus_z,
+                            diopter=dpt,
+                            predictor=self.lens_config.predictor,
+                        )
+                        self._timing_rows.append(
+                            {
+                                "t_braid": timestamp,
+                                "t_relay": t_relay,
+                                "t_lens_recv": t_lens_recv,
+                                "t_serial_start": t_serial_start,
+                                "t_diopter_sent": t_diopter_sent,
+                                "delay_ms": delay_ms,
+                                "frame": update.get("frame"),
+                                "obj_id": self.current_tracked_obj,
+                                "x": x,
+                                "y": y,
+                                "z": z,
+                                "focus_z": focus_z,
+                                "diopter": dpt,
+                                "target_diopter": target_dpt,
+                                "predictor": self.lens_config.predictor,
+                            }
+                        )
+                        if is_first_command:
+                            self._publish_latency(update, t_diopter_sent)
+                    except Exception as e:
+                        self._log_error_throttled(f"Error adjusting lens: {e}")
+                        self._lens_failures.failure(e)
+
+                except PersistentFailure:
+                    raise
+
                 except Exception as e:
-                    self._log_error_throttled(f"Error adjusting lens: {e}")
-
-            except Exception as e:
-                self._log_error_throttled(f"Error in Liquid Lens process: {e}")
-
-        self._flush_suppressed_errors()
-        self.logger.info("Liquid Lens process stopped.")
-        self.close()
+                    self._log_error_throttled(f"Error in Liquid Lens process: {e}")
+        finally:
+            self._flush_suppressed_errors()
+            self.logger.info("Liquid Lens process stopped.")
+            self.close()
 
     def close(self):
         self.is_running = False
