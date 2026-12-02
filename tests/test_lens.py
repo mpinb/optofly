@@ -1,4 +1,6 @@
 import json
+import time
+from types import SimpleNamespace
 
 import pytest
 import zmq
@@ -385,3 +387,97 @@ def test_latency_socket_setsockopt_technique_makes_send_non_blocking():
     finally:
         socket.close()
         context.term()
+
+
+def test_local_timeout_stops_tracking_when_updates_stop(lens):
+    from types import SimpleNamespace
+
+    lens.is_tracking = True
+    lens.lens_config = SimpleNamespace(zone_timeout=2.0)
+
+    lens._last_update_time = 100.0
+
+    warnings, csv_rows = [], []
+
+    lens.logger = SimpleNamespace(warning=lambda msg, *a: warnings.append(msg))
+    lens._log_csv = lambda event, **kw: csv_rows.append((event, kw))
+    lens._flush_timing_csv = lambda: None
+
+    stopped = lens._check_local_timeout(now=103.1)
+
+    assert stopped is True
+    assert lens.is_tracking is False
+    assert csv_rows == [("zone_exit", {"obj_id": 7, "reason": "lens_timeout"})]
+    assert len(warnings) == 1
+
+
+def test_local_timeout_not_triggered_while_updates_arrive(lens):
+    # Arrange: trial started 10 s ago, far past the 3 s limit
+    lens.is_tracking = True
+    lens.lens_config = SimpleNamespace(zone_timeout=2.0)
+    lens._last_update_time = time.monotonic() - 10.0
+    lens.active_braid_socket = FakeSocket(
+        [make_active_message({"obj_id": 7, "frame": 11})]
+    )
+    warnings, csv_rows = [], []
+    lens.logger = SimpleNamespace(warning=lambda msg, *a: warnings.append(msg))
+    lens._log_csv = lambda event, **kw: csv_rows.append((event, kw))
+    lens._flush_timing_csv = lambda: None
+
+    # Act: an update for our fly arrives, then we check
+    assert lens._get_latest_active_update() is not None
+    stopped = lens._check_local_timeout(time.monotonic())
+
+    # Assert
+    assert stopped is False
+    assert lens.is_tracking is True
+    assert warnings == []
+    assert csv_rows == []
+
+
+def test_timeout_at_zone_entry(lens):
+    # Arrange: a previous trial ended 10 s ago; now a new ZONE_ENTER for fly 7 arrives
+    lens.zmq_config = type("Config", (), {"zone_enter_topic": "ZONE_ENTER"})()
+    lens.lens_config = SimpleNamespace(
+        zone_timeout=2.0
+    )  # ← same as the other cases (limit 3 s)
+    lens._last_update_time = time.monotonic() - 10
+    lens.is_tracking = False
+    lens.current_tracked_obj = None
+    lens._timing_rows = ["stale"]
+    lens._recording_obj_id = None
+    lens._recording_frame = None
+    lens._log_csv = lambda *args, **kwargs: None
+    warnings = []  # ← record warnings
+    lens.logger = SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda msg, *a: warnings.append(msg),
+    )
+    lens._flush_timing_csv = lambda: None  # ← in case _stop_tracking runs
+    lens.trigger_socket = FakeSocket(
+        [
+            [
+                b"ZONE_ENTER",
+                json.dumps(
+                    {"obj_id": 7, "frame": 12, "x": 0.1, "y": 0.2, "z": 0.3}
+                ).encode("utf-8"),
+            ]
+        ]
+    )
+
+    # Act: ZONE_ENTER, then immediately ask "is this trial dead?"
+    lens._drain_trigger_socket()
+    stopped = lens._check_local_timeout(time.monotonic())  # ← keep the answer
+
+    # Assert: the new trial is alive, with its first command still waiting
+    assert stopped is False
+    assert lens.is_tracking is True
+    assert lens.current_tracked_obj == 7
+    assert warnings == []
+    assert lens._pending_first_update == {
+        "obj_id": 7,
+        "frame": 12,
+        "x": 0.1,
+        "y": 0.2,
+        "z": 0.3,
+    }

@@ -1,22 +1,22 @@
 import csv
+import json
 import multiprocessing as mp
 import os
 import statistics
 import time
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import numpy as np
 import zmq
-import json
+from optotune_lens import ICC1C as LensDriver
 
 from src.utils.config import AppConfig
 from src.utils.csv_writer import CSVWriter
 from src.utils.trigger_timing import extract_trigger_timing
 from src.utils.worker import WorkerProcess
-from optotune_lens import ICC1C as LensDriver
-
 
 VALID_CALIBRATION_MODELS = ("linear", "quadratic", "power", "inverse")
+LOCAL_TIMEOUT_FACTOR = 1.5
 
 
 def configure_active_braid_socket(sock, zmq_config) -> None:
@@ -40,7 +40,7 @@ def configure_active_braid_socket(sock, zmq_config) -> None:
 
 
 def _is_lens_rate_limited(
-    pending_first_update: Optional[dict], last_cmd_time: float, now_monotonic: float
+    pending_first_update: dict | None, last_cmd_time: float, now_monotonic: float
 ) -> bool:
     """True if this iteration should be skipped without reading from the
     active-feed socket or running the predictor, because we are still
@@ -180,8 +180,8 @@ class LiquidLens(WorkerProcess):
         self,
         event: mp.Event,
         config_path: str = "configs/config.toml",
-        braid_folder: Optional[str] = None,
-        video_folder: Optional[str] = None,
+        braid_folder: str | None = None,
+        video_folder: str | None = None,
         process_name: str = "LiquidLens",
         log_level: str = "INFO",
         log_color: str = "GREEN",
@@ -213,19 +213,20 @@ class LiquidLens(WorkerProcess):
         # Last diopter actually commanded to the lens, for slew-rate limiting.
         # Persists across trials so the onset jump is ramped from the lens's
         # real resting position. None until the first command is sent.
-        self._last_dpt: Optional[float] = None
+        self._last_dpt: float | None = None
         # Monotonic timestamp of the last serial command; enforces the lens's
         # 25 ms minimum inter-command interval (~40 Hz max update rate).
         self._last_cmd_time: float = 0.0
 
         self._timing_rows: list = []
-        self._recording_obj_id: Optional[int] = None
-        self._recording_frame: Optional[int] = None
-        self._pending_first_update: Optional[dict] = None
+        self._recording_obj_id: int | None = None
+        self._recording_frame: int | None = None
+        self._pending_first_update: dict | None = None
+        self._last_update_time: float | None = None
 
         # Consecutive-duplicate suppression for the focus loop's error paths;
         # see _log_error_throttled().
-        self._last_error_message: Optional[str] = None
+        self._last_error_message: str | None = None
         self._suppressed_error_count: int = 0
 
     def initialize(self):
@@ -398,8 +399,31 @@ class LiquidLens(WorkerProcess):
             payload = json.loads(raw)
             if payload.get("obj_id") == self.current_tracked_obj:
                 latest = payload
+                self._last_update_time = time.monotonic()
 
         return latest
+
+    def _check_local_timeout(self, now: float) -> bool:
+        """
+        Backstop if ZONE_EXIT never arrives. Returns True if tracking was stopped.
+        """
+        limit = LOCAL_TIMEOUT_FACTOR * self.lens_config.zone_timeout
+
+        if not self.is_tracking or now - self._last_update_time < limit:
+            return False
+
+        self.logger.warning(
+            "[#%d obj=%d] no update for %.1fs and no ZONE_EXIT; stopping lens locally",
+            self._trial_count,
+            self.current_tracked_obj,
+            limit,
+        )
+
+        self._log_csv(
+            "zone_exit", obj_id=self.current_tracked_obj, reason="lens_timeout"
+        )
+        self._stop_tracking()
+        return True
 
     def _drain_trigger_socket(self):
         """Process all pending zone enter/exit events."""
@@ -422,6 +446,7 @@ class LiquidLens(WorkerProcess):
                     )
                     self.is_tracking = True
                     self.current_tracked_obj = obj_id
+                    self._last_update_time = time.monotonic()
                     self._log_csv("zone_enter", obj_id=obj_id)
                     self._timing_rows = []
                     self._recording_obj_id = obj_id
@@ -518,6 +543,9 @@ class LiquidLens(WorkerProcess):
                 ):
                     continue
 
+                if self._check_local_timeout(time.monotonic()):
+                    continue
+
                 if self._pending_first_update is not None:
                     is_first_command = True
                     update = self._pending_first_update
@@ -562,6 +590,7 @@ class LiquidLens(WorkerProcess):
                     now = time.monotonic()
                     if now - self._last_cmd_time < 0.025:
                         continue
+
                     self._last_dpt = dpt
                     self._last_cmd_time = now
                     t_serial_start = time.time()
