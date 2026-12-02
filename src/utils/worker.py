@@ -1,7 +1,33 @@
 import logging
 import signal
-from multiprocessing import Process, Event
+from multiprocessing import Event, Process
+
 from src.utils.logger import configure_process_logging
+
+
+class PersistentFailure(Exception):
+    """Raised when a worker's errors are persistent, not transient.
+    Escaping _run() makes WorkerProcess report it and the process exit."""
+
+
+class ConsecutiveFailures:
+    """Count consecutive failures; any success resets the counter.
+    Raises PersistentFailure once `limit` failures happen in a row."""
+
+    def __init__(self, limit: int):
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1, got {limit}")
+        self.limit, self.count = limit, 0
+
+    def success(self):
+        self.count = 0
+
+    def failure(self, exc: Exception):
+        self.count += 1
+        if self.count >= self.limit:
+            raise PersistentFailure(
+                f"{self.count} consecutive failures, last: {exc}"
+            ) from exc
 
 
 class WorkerProcess(Process):
@@ -53,6 +79,8 @@ class WorkerProcess(Process):
         self.logger = logging.getLogger(self.__class__.__module__)
         try:
             self._run()
+        except PersistentFailure:
+            raise
         except Exception as e:
             self._report_failure(e)
             if self.logger:
